@@ -1,3 +1,4 @@
+import itertools
 import math
 import time
 from dataclasses import dataclass
@@ -15,9 +16,7 @@ def load_config(path=CONFIG_PATH):
         return yaml.safe_load(f)
 
 
-# Central config shared by baseline.py, make_dataset.py, and train.py.
 CONFIG = load_config()
-
 EPS = 1.0e-12
 
 
@@ -29,16 +28,6 @@ class Pose6D:
     roll_deg: float
     pitch_deg: float
     yaw_deg: float
-
-
-@dataclass(frozen=True)
-class CombinationResult:
-    mode_count: int
-    indices: tuple
-    worst_correlation: float
-    worst_correlation_db: float
-    combinations_checked: int
-    exact: bool
 
 
 def pose_from_mapping(values):
@@ -155,11 +144,6 @@ def received_fields_for_focus_points(tx_points, rx_points, focus_points, tx_cell
 
 
 def focus_correlation_matrix(pose, config=CONFIG):
-    # Paper-inspired orthogonality check:
-    # build one focusing current per candidate Rx point, propagate each current
-    # to the Rx aperture with the scalar Green function, then measure the
-    # normalized inner product between received aperture fields. The search
-    # minimizes the worst-case magnitude of this cross-correlation.
     tx_points, tx_cell_area, _ = tx_grid(config)
     rx_points, rx_cell_area, rx_local_points = rx_grid(pose, config)
     k = wavenumber(config)
@@ -194,121 +178,6 @@ def combination_worst_correlation(correlation, indices):
     return float(np.max(upper)) if upper.size else 0.0
 
 
-def greedy_initial_combination(correlation, mode_count, center_index):
-    if mode_count == 1:
-        return (int(center_index),)
-
-    n_candidates = correlation.shape[0]
-    selected = [int(center_index)]
-    while len(selected) < mode_count:
-        scores = np.max(correlation[:, selected], axis=1)
-        scores[selected] = np.inf
-        next_index = int(np.argmin(scores))
-        if not np.isfinite(scores[next_index]):
-            break
-        selected.append(next_index)
-
-    if len(selected) != mode_count:
-        return tuple(range(mode_count))
-    return tuple(sorted(selected))
-
-
-def best_pair(correlation):
-    mask = np.triu(np.ones(correlation.shape, dtype=bool), k=1)
-    values = np.where(mask, correlation, np.inf)
-    flat_index = int(np.argmin(values))
-    i, j = np.unravel_index(flat_index, correlation.shape)
-    score = float(correlation[i, j])
-    checked = correlation.shape[0] * (correlation.shape[0] - 1) // 2
-    return (int(i), int(j)), score, checked
-
-
-def best_combination_for_mode_count(correlation, mode_count, config=CONFIG):
-    n_candidates = correlation.shape[0]
-    if mode_count < 1:
-        raise ValueError("mode_count must be >= 1")
-    if mode_count > n_candidates:
-        raise ValueError("mode_count exceeds candidate count")
-
-    center_index = grid_center_index(config)
-    if mode_count == 1:
-        return CombinationResult(
-            mode_count=1,
-            indices=(center_index,),
-            worst_correlation=0.0,
-            worst_correlation_db=-math.inf,
-            combinations_checked=1,
-            exact=True,
-        )
-
-    if mode_count == 2:
-        indices, score, checked = best_pair(correlation)
-        return CombinationResult(
-            mode_count=2,
-            indices=indices,
-            worst_correlation=score,
-            worst_correlation_db=linear_to_db(score),
-            combinations_checked=checked,
-            exact=True,
-        )
-
-    initial = greedy_initial_combination(correlation, mode_count, center_index)
-    best_indices = initial
-    best_score = combination_worst_correlation(correlation, initial)
-    combinations_checked = 0
-    exact = True
-    max_combinations = config.get("max_combinations_per_mode")
-
-    class SearchLimitReached(Exception):
-        pass
-
-    def search(start, selected, current_worst):
-        nonlocal best_indices, best_score, combinations_checked, exact
-
-        remaining = mode_count - len(selected)
-        if remaining == 0:
-            combinations_checked += 1
-            if current_worst < best_score:
-                best_score = float(current_worst)
-                best_indices = tuple(selected)
-            if max_combinations is not None and combinations_checked >= int(max_combinations):
-                exact = False
-                raise SearchLimitReached
-            return
-
-        if n_candidates - start < remaining:
-            return
-
-        last_start = n_candidates - remaining
-        for index in range(start, last_start + 1):
-            if selected:
-                pair_worst = float(np.max(correlation[index, selected]))
-                next_worst = max(current_worst, pair_worst)
-            else:
-                next_worst = current_worst
-
-            if next_worst >= best_score:
-                continue
-
-            selected.append(index)
-            search(index + 1, selected, next_worst)
-            selected.pop()
-
-    try:
-        search(0, [], 0.0)
-    except SearchLimitReached:
-        pass
-
-    return CombinationResult(
-        mode_count=mode_count,
-        indices=tuple(int(v) for v in best_indices),
-        worst_correlation=float(best_score),
-        worst_correlation_db=linear_to_db(best_score),
-        combinations_checked=int(combinations_checked),
-        exact=exact,
-    )
-
-
 def index_to_grid_rc(index, config=CONFIG):
     n = int(config["rx_grid_n"])
     return int(index) // n, int(index) % n
@@ -318,92 +187,356 @@ def indices_to_grid_rc(indices, config=CONFIG):
     return [index_to_grid_rc(index, config) for index in indices]
 
 
-def find_communication_modes(pose, config=CONFIG, verbose=False):
-    threshold_db = float(config["orthogonality_db_threshold"])
-    threshold_linear = db_to_linear(threshold_db)
-    max_mode_search_enabled = bool(config.get("max_mode_search_enabled", True))
-    max_mode_search = config.get("max_mode_search") if max_mode_search_enabled else None
+def format_indices(indices):
+    return ";".join(str(int(index)) for index in indices)
+
+
+def selection_grid(indices, config=CONFIG):
+    n = int(config["rx_grid_n"])
+    grid = np.zeros((n, n), dtype=float)
+    for index in indices:
+        row, col = index_to_grid_rc(index, config)
+        if 0 <= row < n and 0 <= col < n:
+            grid[row, col] = 1.0
+    return grid
+
+
+def draw_focus_grid(ax, indices, config=CONFIG, title="Baseline focus points"):
+    from matplotlib.colors import ListedColormap
+
+    n = int(config["rx_grid_n"])
+    grid = selection_grid(indices, config)
+    cmap = ListedColormap(["#f4f4f4", "#2563eb"])
+    ax.imshow(grid, origin="upper", vmin=0, vmax=1, cmap=cmap, interpolation="nearest")
+    ax.set_title(title)
+    ax.set_xticks(range(n))
+    ax.set_yticks(range(n))
+    ax.set_xlabel("col")
+    ax.set_ylabel("row")
+    ax.set_xticks(np.arange(-0.5, n, 1), minor=True)
+    ax.set_yticks(np.arange(-0.5, n, 1), minor=True)
+    ax.grid(which="minor", color="white", linewidth=2)
+    ax.tick_params(which="minor", bottom=False, left=False)
+
+    selected = set(int(index) for index in indices)
+    for row in range(n):
+        for col in range(n):
+            index = row * n + col
+            is_selected = index in selected
+            ax.text(
+                col,
+                row,
+                str(index),
+                ha="center",
+                va="center",
+                fontsize=10,
+                fontweight="bold" if is_selected else "normal",
+                color="white" if is_selected else "#777777",
+            )
+
+
+
+
+@dataclass(frozen=True)
+class SumRateResult:
+    mode_count: int
+    indices: tuple
+    sum_rate_bps_hz: float
+    per_mode_snr_linear: float
+    per_mode_rates_bps_hz: tuple
+    sinr_linear: tuple
+    worst_correlation: float
+    worst_correlation_db: float
+    combinations_checked: int
+    exact: bool
+
+
+def sum_rate_config(config=CONFIG):
+    cfg = config.get("sum_rate_baseline")
+    if not isinstance(cfg, dict):
+        raise ValueError("config.yaml must contain a sum_rate_baseline section.")
+
+    required = (
+        "snr_db",
+        "min_sinr_linear",
+        "exact_chunk_size",
+    )
+    missing = [key for key in required if key not in cfg]
+    if missing:
+        raise ValueError(f"Missing sum_rate_baseline config keys: {', '.join(missing)}")
+
+    return cfg
+
+
+def power_db_to_linear(db_value):
+    return 10.0 ** (float(db_value) / 10.0)
+
+
+def power_linear_to_db(value):
+    value = float(value)
+    if value <= 0.0:
+        return -math.inf
+    return 10.0 * math.log10(max(value, EPS))
+
+
+def per_mode_snr(total_snr_linear, mode_count):
+    return float(total_snr_linear) / max(int(mode_count), 1)
+
+
+def combination_link_metrics(correlation, indices, total_snr_linear):
+    indices = tuple(int(v) for v in indices)
+    if not indices:
+        return 0.0, tuple(), tuple()
+
+    sub = correlation[np.ix_(indices, indices)]
+    interference_power = np.square(sub).sum(axis=1)
+    stream_snr = per_mode_snr(total_snr_linear, len(indices))
+    sinr = stream_snr / (1.0 + stream_snr * interference_power)
+    rates = np.log2(1.0 + sinr)
+    return float(rates.sum()), tuple(float(v) for v in rates), tuple(float(v) for v in sinr)
+
+
+def make_result(correlation, indices, total_snr_linear, combinations_checked, exact):
+    indices = tuple(sorted(int(v) for v in indices))
+    sum_rate, rates, sinr = combination_link_metrics(correlation, indices, total_snr_linear)
+    worst = combination_worst_correlation(correlation, indices)
+    return SumRateResult(
+        mode_count=len(indices),
+        indices=indices,
+        sum_rate_bps_hz=float(sum_rate),
+        per_mode_snr_linear=per_mode_snr(total_snr_linear, len(indices)),
+        per_mode_rates_bps_hz=rates,
+        sinr_linear=sinr,
+        worst_correlation=float(worst),
+        worst_correlation_db=linear_to_db(worst),
+        combinations_checked=int(combinations_checked),
+        exact=bool(exact),
+    )
+
+
+def combination_chunks(n_candidates, mode_count, chunk_size):
+    chunk = []
+    for combo in itertools.combinations(range(n_candidates), mode_count):
+        chunk.append(combo)
+        if len(chunk) >= chunk_size:
+            yield np.asarray(chunk, dtype=np.int16)
+            chunk.clear()
+
+    if chunk:
+        yield np.asarray(chunk, dtype=np.int16)
+
+
+def score_combination_chunk(correlation_power, combos, total_snr_linear, min_sinr_linear):
+    sub = correlation_power[combos[:, :, None], combos[:, None, :]]
+    interference_power = sub.sum(axis=2)
+    stream_snr = per_mode_snr(total_snr_linear, combos.shape[1])
+    sinr = stream_snr / (1.0 + stream_snr * interference_power)
+    scores = np.log2(1.0 + sinr).sum(axis=1)
+    valid = np.all(sinr >= min_sinr_linear, axis=1)
+    return np.where(valid, scores, -np.inf)
+
+
+def best_sum_rate_for_mode_count(correlation, mode_count, total_snr_linear, min_sinr_linear, config=CONFIG):
+    n_candidates = int(correlation.shape[0])
+    if mode_count < 1:
+        raise ValueError("mode_count must be >= 1")
+    if mode_count > n_candidates:
+        raise ValueError("mode_count exceeds candidate count")
+
+    cfg = sum_rate_config(config)
+    chunk_size = max(1, int(cfg["exact_chunk_size"]))
+    correlation_power = np.square(correlation).astype(np.float32)
+
+    best_score = -math.inf
+    best_indices = None
+    checked = 0
+
+    for combos in combination_chunks(n_candidates, mode_count, chunk_size):
+        scores = score_combination_chunk(
+            correlation_power=correlation_power,
+            combos=combos,
+            total_snr_linear=total_snr_linear,
+            min_sinr_linear=min_sinr_linear,
+        )
+        local_best = int(np.argmax(scores))
+        local_score = float(scores[local_best])
+        if np.isfinite(local_score) and local_score > best_score:
+            best_score = local_score
+            best_indices = tuple(int(v) for v in combos[local_best])
+        checked += int(len(combos))
+
+    if best_indices is None:
+        return None, checked
+
+    return make_result(
+        correlation=correlation,
+        indices=best_indices,
+        total_snr_linear=total_snr_linear,
+        combinations_checked=checked,
+        exact=True,
+    ), checked
+
+
+def find_sum_rate_modes(pose, config=CONFIG, verbose=False):
+    cfg = sum_rate_config(config)
+    snr_db = float(cfg["snr_db"])
+    min_sinr_linear = float(cfg["min_sinr_linear"])
+    total_snr_linear = power_db_to_linear(snr_db)
 
     started = time.time()
     correlation, rx_points, rx_local_points = focus_correlation_matrix(pose, config)
-    n_candidates = correlation.shape[0]
-    if max_mode_search is None:
-        max_mode_search = n_candidates
-    max_mode_search = min(int(max_mode_search), n_candidates)
+    n_candidates = int(correlation.shape[0])
 
-    accepted = None
     history = []
+    best = None
+    invalid_mode_counts = []
+    total_combinations_checked = 0
 
-    for mode_count in range(1, max_mode_search + 1):
-        result = best_combination_for_mode_count(correlation, mode_count, config)
-        is_valid = result.worst_correlation <= threshold_linear + EPS
-        history.append({"result": result, "valid": is_valid})
+    for mode_count in range(1, n_candidates + 1):
+        result, checked = best_sum_rate_for_mode_count(
+            correlation=correlation,
+            mode_count=mode_count,
+            total_snr_linear=total_snr_linear,
+            min_sinr_linear=min_sinr_linear,
+            config=config,
+        )
+        total_combinations_checked += checked
+
+        if result is None:
+            invalid_mode_counts.append(mode_count)
+            if verbose:
+                print(
+                    f"N={mode_count:02d} | no valid combo "
+                    f"(min SINR {min_sinr_linear:.6g} linear, "
+                    f"{power_linear_to_db(min_sinr_linear):.2f} dB) | checked={checked:,} | exact"
+                )
+            continue
+
+        history.append(result)
+        if best is None or result.sum_rate_bps_hz > best.sum_rate_bps_hz:
+            best = result
 
         if verbose:
-            status = "OK" if is_valid else "STOP"
-            exact = "exact" if result.exact else "limited"
             print(
-                f"N={mode_count:02d} | worst={result.worst_correlation_db:8.2f} dB "
-                f"| checked={result.combinations_checked:,} | {exact} | {status}"
+                f"N={mode_count:02d} | sum_rate={result.sum_rate_bps_hz:8.4f} b/s/Hz "
+                f"| worst={result.worst_correlation_db:8.2f} dB "
+                f"| checked={result.combinations_checked:,} | exact"
             )
 
-        if not is_valid:
-            break
-        accepted = result
-
     elapsed_s = time.time() - started
-    if accepted is None:
-        accepted = history[0]["result"]
+    if best is None:
+        raise ValueError(
+            "No valid sum-rate combination found. "
+            "Lower sum_rate_baseline.min_sinr_linear or raise sum_rate_baseline.snr_db."
+        )
 
-    best_indices = tuple(int(v) for v in accepted.indices)
+    best_indices = tuple(int(v) for v in best.indices)
+
     return {
         "pose": pose,
-        "mode_count": int(accepted.mode_count),
+        "mode_count": int(best.mode_count),
         "focus_indices": best_indices,
         "focus_grid_rc": indices_to_grid_rc(best_indices, config),
         "focus_points_m": rx_points[list(best_indices)],
         "focus_local_points_m": rx_local_points[list(best_indices)],
-        "worst_correlation": float(accepted.worst_correlation),
-        "worst_correlation_db": float(accepted.worst_correlation_db),
+        "sum_rate_bps_hz": float(best.sum_rate_bps_hz),
+        "per_mode_snr_linear": float(best.per_mode_snr_linear),
+        "per_mode_snr_db": power_linear_to_db(best.per_mode_snr_linear),
+        "per_mode_rates_bps_hz": best.per_mode_rates_bps_hz,
+        "sinr_linear": best.sinr_linear,
+        "snr_db": snr_db,
+        "min_sinr_linear": float(min_sinr_linear),
+        "min_sinr_db": power_linear_to_db(min_sinr_linear),
+        "snr_model": "total_power_split_by_mode_count",
+        "worst_correlation": float(best.worst_correlation),
+        "worst_correlation_db": float(best.worst_correlation_db),
         "history": history,
+        "invalid_mode_counts": invalid_mode_counts,
+        "local_history": [],
         "elapsed_s": elapsed_s,
-        "threshold_db": threshold_db,
-        "max_mode_search_enabled": max_mode_search_enabled,
-        "max_mode_search": int(max_mode_search),
+        "exact_global": True,
+        "result_exact": True,
+        "exact_search_up_to_mode_count": int(n_candidates),
+        "total_combinations_checked": int(total_combinations_checked),
     }
+
+
+def find_communication_modes(pose, config=CONFIG, verbose=False):
+    return find_sum_rate_modes(pose, config, verbose=verbose)
 
 
 def format_indices(indices):
     return ";".join(str(int(index)) for index in indices)
 
 
+def show_sum_rate_plot(result, config=CONFIG):
+    import matplotlib.pyplot as plt
+
+    pose = result["pose"]
+    indices = result["focus_indices"]
+    fig, ax = plt.subplots(1, 1, figsize=(5.2, 4.8), constrained_layout=True)
+    draw_focus_grid(
+        ax,
+        indices,
+        config,
+        title=f"Sum-rate result ({len(indices)})",
+    )
+    fig.suptitle(
+        f"x={pose.x_m:.3f} m, y={pose.y_m:.3f} m, z={pose.z_m:.3f} m | "
+        f"sum-rate={result['sum_rate_bps_hz']:.2f} b/s/Hz"
+    )
+    plt.show()
+    plt.close(fig)
+
+
 def main():
     pose = pose_from_mapping(CONFIG["baseline_pose"])
+    cfg = sum_rate_config(CONFIG)
+
     print("=" * 72)
-    print("3D planar focusing baseline")
+    print("3D planar focusing sum-rate baseline")
     print("=" * 72)
     print(f"Tx grid: {CONFIG['tx_grid_n']} x {CONFIG['tx_grid_n']}")
     print(f"Rx grid: {CONFIG['rx_grid_n']} x {CONFIG['rx_grid_n']}")
-    print(f"threshold: {CONFIG['orthogonality_db_threshold']} dB")
-    if CONFIG.get("max_mode_search_enabled", True):
-        print(f"max mode search: {CONFIG['max_mode_search']}")
-    else:
-        print("max mode search: disabled")
+    print(f"Total SNR: {cfg['snr_db']} dB")
+    print(
+        "minimum SINR per selected mode: "
+        f"{float(cfg['min_sinr_linear']):.6g} linear "
+        f"({power_linear_to_db(float(cfg['min_sinr_linear'])):.2f} dB)"
+    )
+    n_candidates = int(CONFIG["rx_grid_n"]) ** 2
+    print(f"exhaustive search: all non-empty subsets of {n_candidates} candidates")
+    print(f"total combinations: {2 ** n_candidates - 1:,}")
     print(f"pose: {pose}")
     print()
 
-    result = find_communication_modes(pose, CONFIG, verbose=True)
+    result = find_sum_rate_modes(pose, CONFIG, verbose=True)
 
     print()
     print("=" * 72)
-    print(f"max focusable communication modes: {result['mode_count']}")
+    print(f"best sum-rate: {result['sum_rate_bps_hz']:.6f} b/s/Hz")
+    print(f"SNR model: {result['snr_model']}")
+    print(f"mode count: {result['mode_count']}")
+    print(f"per-mode SNR after split: {result['per_mode_snr_db']:.2f} dB")
+    print(
+        f"minimum SINR constraint: {result['min_sinr_linear']:.6g} linear "
+        f"({result['min_sinr_db']:.2f} dB)"
+    )
     print(f"focus indices: {format_indices(result['focus_indices'])}")
     print(f"focus grid rc: {result['focus_grid_rc']}")
     print(f"worst cross-correlation: {result['worst_correlation_db']:.2f} dB")
-    print("focus points [m]:")
-    for index, point in zip(result["focus_indices"], result["focus_points_m"]):
-        print(f"  {index:4d}: [{point[0]: .6f}, {point[1]: .6f}, {point[2]: .6f}]")
+    print(f"exact global search: {result['exact_global']}")
+    print(f"combinations checked: {result['total_combinations_checked']:,}")
     print(f"elapsed: {result['elapsed_s']:.2f} s")
+    print("per-mode rates [b/s/Hz]:")
+    for index, rate, sinr in zip(
+        result["focus_indices"],
+        result["per_mode_rates_bps_hz"],
+        result["sinr_linear"],
+    ):
+        print(f"  {index:4d}: rate={rate: .6f}, SINR={sinr: .6f} ({power_linear_to_db(sinr): .2f} dB)")
+
+    show_sum_rate_plot(result, CONFIG)
 
 
 if __name__ == "__main__":

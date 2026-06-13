@@ -1,9 +1,9 @@
 # Tx is fixed at the global origin on the XY plane.
 # Dataset/train use only Rx center position: rx_x_m, rx_y_m, rx_z_m.
 # baseline_pose keeps zero rotations for the parallel Tx/Rx case.
-rx_side_length_m: 0.30
-tx_side_length_m: 1.00
-rx_grid_n: 6
+rx_side_length_m: 0.05
+tx_side_length_m: 1
+rx_grid_n: 5
 tx_grid_n: 100
 c0_mps: 300000000.0
 frequency_hz: 28000000000.0
@@ -14,9 +14,16 @@ max_mode_search: 8
 # null means exhaustive search. Set an integer to cap very large searches.
 max_combinations_per_mode: null
 
+sum_rate_baseline:
+  # Total SNR shared by all selected modes. Per-mode SNR becomes snr / mode_count.
+  snr_db: 40
+  # Every selected mode must satisfy this linear SINR floor.
+  min_sinr_linear: 0.0
+  exact_chunk_size: 65536
+
 baseline_pose:
-  x_m: 0.0
-  y_m: 0.0
+  x_m: 0
+  y_m: 0
   z_m: 1.5
   roll_deg: 0.0
   pitch_deg: 0.0
@@ -27,18 +34,18 @@ dataset:
   num_workers: 1
   chunksize: 1
   x_m:
-    min: -0.5
-    max: 0.5
+    min: -0.25
+    max: 0.25
     step: 0.1
     decimals: 2
   y_m:
-    min: -0.5
-    max: 0.5
+    min: -0.25
+    max: 0.25
     step: 0.1
     decimals: 2
   z_m:
     min: 1.0
-    max: 2.0
+    max: 1.5
     step: 0.1
     decimals: 2
 
@@ -62,6 +69,32 @@ train:
   peak_tolerance_grid: 1
   weight_decay: 0.0001
   use_pos_weight: false
+
+train_unsupervized:
+  num_samples: 10000
+  seed: 0
+  train_cache_path: unsupervized_train_correlations.npz
+  checkpoint_path: focus_model_3d_unsupervized.pt
+  batch_size: 256
+  epochs: 1000
+  lr: 0.001
+  weight_decay: 0.0001
+  hidden_size: 512
+  hidden_layers: 4
+  dropout: 0.10
+  temperature: 1.0
+  count_min: 1
+  count_max: 25
+  count_temperature: 1.0
+  sum_rate_weight: 1.0
+  sinr_penalty_weight: 50.0
+  binary_weight: 0.01
+  count_entropy_weight: 0.01
+  eval_every: 200
+  eval_max_rows: 512
+  eval_cache_path: unsupervized_validation_correlations.npz
+  rebuild_train_cache: false
+  rebuild_eval_cache: false
 
 validation:
   dataset_path: validation.csv
