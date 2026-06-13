@@ -1,13 +1,13 @@
-# Tx is a square aperture centered at (0, 0, 0) on the xy-plane.
-# Rx pose is 6DoF: center position (x, y, z) and Euler angles
-# roll/pitch/yaw in degrees. Rotation order is Rz(yaw) @ Ry(pitch) @ Rx(roll).
+# Tx is fixed at the global origin on the XY plane.
+# Dataset/train use only Rx center position: rx_x_m, rx_y_m, rx_z_m.
+# baseline_pose keeps zero rotations for the parallel Tx/Rx case.
 rx_side_length_m: 0.30
 tx_side_length_m: 1.00
-rx_grid_n: 7
+rx_grid_n: 6
 tx_grid_n: 100
 c0_mps: 300000000.0
 frequency_hz: 28000000000.0
-orthogonality_db_threshold: -30.0
+orthogonality_db_threshold: -35.0
 max_mode_search_enabled: false
 max_mode_search: 8
 
@@ -23,10 +23,9 @@ baseline_pose:
   yaw_deg: 0.0
 
 dataset:
-  output_path: dataset.csv
-  num_workers: 4
+  output_path: train.csv
+  num_workers: 1
   chunksize: 1
-  rotation_enabled: false # false는 roll pitch yaw 사용안함(그냥 평행)
   x_m:
     min: -0.5
     max: 0.5
@@ -42,32 +41,30 @@ dataset:
     max: 2.0
     step: 0.1
     decimals: 2
-  roll_deg:
-    min: 0.0
-    max: 0.0
-    step: 1.0
-    decimals: 1
-  pitch_deg:
-    min: -10.0
-    max: 10.0
-    step: 5.0
-    decimals: 1
-  yaw_deg:
-    min: -10.0
-    max: 10.0
-    step: 5.0
-    decimals: 1
+
+validation_dataset:
+  output_path: validation.csv
+  num_samples: 13310
+  seed: 42
+  decimals: 3
 
 train:
-  dataset_path: dataset.csv
+  dataset_path: train.csv
   checkpoint_path: focus_model_3d.pt
   batch_size: 256
-  epochs: 1000
+  epochs: 5000
   lr: 0.001
   hidden_size: 512
+  hidden_layers: 4
   dropout: 0.10
-  label_sigma_grid: 1.2
+  peak_selection: threshold
   peak_threshold: 0.4
   peak_tolerance_grid: 1
   weight_decay: 0.0001
   use_pos_weight: false
+
+validation:
+  dataset_path: validation.csv
+  link_metrics_enabled: true
+  snr_db: 20.0
+  max_rows: null

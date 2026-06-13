@@ -27,26 +27,17 @@ def parse_int_list(text):
     return [int(value) for value in text.split(";") if value]
 
 
-def gaussian_label(indices, grid_n, sigma):
-    label = np.zeros((grid_n, grid_n), dtype=np.float32)
-    rr, cc = np.indices((grid_n, grid_n), dtype=np.float32)
-
+def multihot_label(indices, grid_n):
+    label = np.zeros(grid_n * grid_n, dtype=np.float32)
     for index in indices:
-        if index < 0 or index >= grid_n * grid_n:
-            continue
-        row = index // grid_n
-        col = index % grid_n
-        dist2 = (rr - row) ** 2 + (cc - col) ** 2
-        bump = np.exp(-0.5 * dist2 / max(float(sigma) ** 2, 1.0e-12))
-        label = np.maximum(label, bump.astype(np.float32))
-
-    return label.reshape(-1)
+        if 0 <= index < grid_n * grid_n:
+            label[index] = 1.0
+    return label
 
 
 def load_dataset(path=None):
     dataset_path = resolve_path(path or TRAIN_CONFIG["dataset_path"])
     grid_n = int(baseline.CONFIG["rx_grid_n"])
-    sigma = float(TRAIN_CONFIG["label_sigma_grid"])
 
     x_rows = []
     y_rows = []
@@ -58,13 +49,10 @@ def load_dataset(path=None):
                     float(row["rx_x_m"]),
                     float(row["rx_y_m"]),
                     float(row["rx_z_m"]),
-                    float(row["roll_deg"]),
-                    float(row["pitch_deg"]),
-                    float(row["yaw_deg"]),
                 ]
             )
             indices = parse_int_list(row["focus_indices"])
-            y_rows.append(gaussian_label(indices, grid_n, sigma))
+            y_rows.append(multihot_label(indices, grid_n))
 
     if not x_rows:
         raise ValueError(f"No data found in {dataset_path}. Run make_dataset.py first.")
@@ -86,31 +74,27 @@ def pos_weight(y):
 
 
 class Focus3DMLP(nn.Module):
-    def __init__(self, output_size):
+    def __init__(self, output_size, input_size=3, hidden_size=None, hidden_layers=None, dropout=None):
         super().__init__()
-        hidden = int(TRAIN_CONFIG["hidden_size"])
-        dropout = float(TRAIN_CONFIG["dropout"])
-        self.net = nn.Sequential(
-            nn.Linear(6, hidden),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden, hidden),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden, hidden),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden, hidden),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden, output_size),
-        )
+        hidden = int(hidden_size if hidden_size is not None else TRAIN_CONFIG["hidden_size"])
+        n_layers = int(hidden_layers if hidden_layers is not None else TRAIN_CONFIG.get("hidden_layers", 4))
+        drop = float(dropout if dropout is not None else TRAIN_CONFIG["dropout"])
+
+        layers = []
+        in_dim = int(input_size)
+        for _ in range(n_layers):
+            layers.extend([nn.Linear(in_dim, hidden), nn.GELU()])
+            if drop > 0.0:
+                layers.append(nn.Dropout(drop))
+            in_dim = hidden
+        layers.append(nn.Linear(hidden, output_size))
+        self.net = nn.Sequential(*layers)
 
     def forward(self, x):
         return self.net(x)
 
 
-def pick_local_peaks_2d(prob, threshold=None, grid_n=None):
+def pick_pred_indices(prob, threshold=None, grid_n=None):
     if hasattr(prob, "detach"):
         prob = prob.detach().cpu().numpy()
     else:
@@ -120,6 +104,12 @@ def pick_local_peaks_2d(prob, threshold=None, grid_n=None):
         threshold = float(TRAIN_CONFIG["peak_threshold"])
     if grid_n is None:
         grid_n = int(baseline.CONFIG["rx_grid_n"])
+
+    mode = str(TRAIN_CONFIG.get("peak_selection", "threshold")).lower()
+    if mode == "threshold":
+        return np.flatnonzero(prob >= threshold).astype(int).tolist()
+    if mode != "local_peak":
+        raise ValueError(f"Unknown peak_selection: {mode}")
 
     grid = prob.reshape(grid_n, grid_n)
     peaks = []
@@ -138,6 +128,14 @@ def pick_local_peaks_2d(prob, threshold=None, grid_n=None):
                 peaks.append(row * grid_n + col)
 
     return peaks
+
+
+def multihot_indices(target, threshold=0.5):
+    if hasattr(target, "detach"):
+        target = target.detach().cpu().numpy()
+    else:
+        target = np.asarray(target, dtype=float)
+    return np.flatnonzero(target >= threshold).astype(int).tolist()
 
 
 def indices_match(pred, true, tolerance=None, grid_n=None):
@@ -174,8 +172,8 @@ def peak_score(logits, targets):
     correct = 0
 
     for prob, target in zip(probs, targets):
-        pred = pick_local_peaks_2d(prob)
-        true = pick_local_peaks_2d(target)
+        pred = pick_pred_indices(prob)
+        true = multihot_indices(target)
         if indices_match(pred, true):
             correct += 1
 
@@ -218,7 +216,9 @@ def train():
     best_loss = float("inf")
 
     print(f"dataset rows: {len(x):,}")
+    print("input features: rx_x_m, rx_y_m, rx_z_m")
     print(f"output grid: {baseline.CONFIG['rx_grid_n']} x {baseline.CONFIG['rx_grid_n']}")
+    print(f"peak selection: {TRAIN_CONFIG.get('peak_selection', 'threshold')}")
     print(f"device: {device}")
 
     for epoch in tqdm(range(1, int(TRAIN_CONFIG["epochs"]) + 1), desc="training", unit="epoch"):
@@ -257,6 +257,8 @@ def train():
                     "feature_std": std,
                     "rx_grid_n": int(baseline.CONFIG["rx_grid_n"]),
                     "output_size": int(y.shape[1]),
+                    "feature_columns": ["rx_x_m", "rx_y_m", "rx_z_m"],
+                    "label_encoding": "multi_hot",
                     "baseline_config": baseline.CONFIG,
                     "train_config": TRAIN_CONFIG,
                     "best_loss": best_loss,
