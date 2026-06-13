@@ -3,6 +3,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -39,12 +40,17 @@ REQUIRED_CONFIG_KEYS = (
     "count_min",
     "count_max",
     "count_temperature",
+    "count_target_temperature",
+    "count_loss_weight",
     "sum_rate_weight",
     "sinr_penalty_weight",
-    "binary_weight",
-    "count_entropy_weight",
+    "output_l2_weight",
+    "ai_greedy_enabled",
+    "ai_greedy_count_radius",
+    "ai_greedy_swap_width",
     "eval_every",
     "eval_max_rows",
+    "eval_reference_path",
     "eval_cache_path",
     "rebuild_train_cache",
     "rebuild_eval_cache",
@@ -87,6 +93,10 @@ def load_train_config():
         raise ValueError(f"train_unsupervized.count_max must be <= {OUTPUT_SIZE}.")
     if int(args.count_min) > int(args.count_max):
         raise ValueError("train_unsupervized.count_min must be <= count_max.")
+    if int(args.ai_greedy_count_radius) < 0:
+        raise ValueError("train_unsupervized.ai_greedy_count_radius must be >= 0.")
+    if int(args.ai_greedy_swap_width) < 0:
+        raise ValueError("train_unsupervized.ai_greedy_swap_width must be >= 0.")
     return args
 
 
@@ -222,29 +232,80 @@ def normalize_features(features):
     return normalized, mean, std
 
 
-def load_validation_features(max_rows=None):
-    validation_path = resolve_path(baseline.CONFIG.get("validation", {}).get("dataset_path", "validation.csv"))
-    features = []
-    with validation_path.open("r", newline="", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            features.append([float(row[name]) for name in FEATURE_COLUMNS])
-            if max_rows is not None and len(features) >= int(max_rows):
-                break
+def load_evaluation_reference(args):
+    reference_path = resolve_path(args.eval_reference_path)
+    if not reference_path.exists():
+        raise FileNotFoundError(
+            f"Evaluation reference not found: {reference_path}. "
+            "Run make_unsupervized_eval_reference.py first."
+        )
 
-    if not features:
-        raise ValueError(f"No validation rows found in {validation_path}")
-    return np.asarray(features, dtype=np.float32)
+    rows = []
+    with reference_path.open("r", newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            rows.append(row)
+
+    rows.sort(key=lambda row: int(row["sample_id"]))
+    max_rows = int(args.eval_max_rows)
+    if max_rows > 0:
+        if len(rows) < max_rows:
+            raise ValueError(
+                f"Evaluation reference is incomplete: {len(rows)}/{max_rows} rows in {reference_path}. "
+                "Finish make_unsupervized_eval_reference.py first."
+            )
+        rows = rows[:max_rows]
+    if not rows:
+        raise ValueError(f"No evaluation rows found in {reference_path}")
+
+    expected_grid_n = int(baseline.CONFIG["rx_grid_n"])
+    expected_snr_db = float(baseline.CONFIG["sum_rate_baseline"]["snr_db"])
+    expected_min_sinr = float(baseline.CONFIG["sum_rate_baseline"]["min_sinr_linear"])
+    for row in rows:
+        if int(row["rx_grid_n"]) != expected_grid_n:
+            raise ValueError(
+                f"Evaluation reference rx_grid_n mismatch in {reference_path}. "
+                "Rebuild the reference dataset."
+            )
+        if not math.isclose(float(row["snr_db"]), expected_snr_db, rel_tol=0.0, abs_tol=1.0e-12):
+            raise ValueError(
+                f"Evaluation reference snr_db mismatch in {reference_path}. "
+                "Rebuild the reference dataset."
+            )
+        if not math.isclose(
+            float(row["min_sinr_linear"]),
+            expected_min_sinr,
+            rel_tol=0.0,
+            abs_tol=1.0e-12,
+        ):
+            raise ValueError(
+                f"Evaluation reference min_sinr_linear mismatch in {reference_path}. "
+                "Rebuild the reference dataset."
+            )
+
+    features = np.asarray(
+        [[float(row[name]) for name in FEATURE_COLUMNS] for row in rows],
+        dtype=np.float32,
+    )
+    optimal_sum_rates = np.asarray(
+        [float(row["optimal_sum_rate_bps_hz"]) for row in rows],
+        dtype=np.float64,
+    )
+    return features, optimal_sum_rates, reference_path
 
 
 def count_values_for_args(args, device=None):
     return torch.arange(int(args.count_min), int(args.count_max) + 1, dtype=torch.long, device=device)
 
 
-def topk_st_mask(mode_logits, mode_probs, k):
+def topk_st_mask(mode_logits, k, temperature):
     indices = torch.topk(mode_logits, k=int(k), dim=1).indices
     hard = torch.zeros_like(mode_logits)
     hard.scatter_(1, indices, 1.0)
-    return hard.detach() - mode_probs.detach() + mode_probs, hard
+
+    centered = mode_logits - mode_logits.mean(dim=1, keepdim=True)
+    scale = centered.detach().square().mean(dim=1, keepdim=True).sqrt().clamp_min(1.0)
+    relaxed = F.softmax(centered / (scale * temperature), dim=1) * float(k)
+    return hard.detach() - relaxed.detach() + relaxed, hard
 
 
 def link_metrics_from_mask(mask, correlation):
@@ -267,7 +328,7 @@ def link_metrics_from_mask(mask, correlation):
 def topk_sum_rate_loss(mode_logits, count_logits, correlation, args):
     mode_temperature = max(float(args.temperature), 1.0e-6)
     count_temperature = max(float(args.count_temperature), 1.0e-6)
-    mode_probs = torch.sigmoid(mode_logits / mode_temperature)
+    target_temperature = max(float(args.count_target_temperature), 1.0e-6)
 
     count_values = count_values_for_args(args, device=mode_logits.device)
     count_slice = count_logits[:, int(args.count_min) - 1:int(args.count_max)]
@@ -279,7 +340,7 @@ def topk_sum_rate_loss(mode_logits, count_logits, correlation, args):
     hard_masks = []
 
     for k in count_values.tolist():
-        mask, hard = topk_st_mask(mode_logits, mode_probs, k)
+        mask, hard = topk_st_mask(mode_logits, k, mode_temperature)
         sum_rate, min_sinr = link_metrics_from_mask(mask, correlation)
         sum_rates.append(sum_rate)
         hard_masks.append(hard)
@@ -293,13 +354,18 @@ def topk_sum_rate_loss(mode_logits, count_logits, correlation, args):
     sum_rate_by_count = torch.stack(sum_rates, dim=1)
     sinr_penalty_by_count = torch.stack(sinr_penalties, dim=1)
 
-    expected_sum_rate = (count_probs * sum_rate_by_count).sum(dim=1)
-    expected_sinr_penalty = (count_probs * sinr_penalty_by_count).sum(dim=1)
+    count_targets = F.softmax(sum_rate_by_count.detach() / target_temperature, dim=1)
+    expected_sum_rate = (count_targets * sum_rate_by_count).sum(dim=1)
+    expected_sinr_penalty = (count_targets * sinr_penalty_by_count).sum(dim=1)
+    count_loss = -(count_targets * F.log_softmax(count_slice / count_temperature, dim=1)).sum(dim=1)
     count_entropy = -(count_probs * count_probs.clamp_min(1.0e-12).log()).sum(dim=1)
+    count_target_entropy = -(count_targets * count_targets.clamp_min(1.0e-12).log()).sum(dim=1)
 
     best_count_pos = count_probs.argmax(dim=1)
+    target_count_pos = count_targets.argmax(dim=1)
     selected_sum_rate = sum_rate_by_count.gather(1, best_count_pos[:, None]).squeeze(1)
     selected_count = count_values[best_count_pos].to(mode_logits.dtype)
+    target_count = count_values[target_count_pos].to(mode_logits.dtype)
     selected_hard_masks = torch.stack(hard_masks, dim=1)[
         torch.arange(mode_logits.size(0), device=mode_logits.device),
         best_count_pos,
@@ -307,13 +373,13 @@ def topk_sum_rate_loss(mode_logits, count_logits, correlation, args):
     _, selected_min_sinr = link_metrics_from_mask(selected_hard_masks, correlation)
     selected_valid = selected_min_sinr >= min_sinr_floor
 
-    binary_penalty = (mode_probs * (1.0 - mode_probs)).mean()
+    output_l2 = mode_logits.square().mean() + count_slice.square().mean()
 
     loss = (
         -float(args.sum_rate_weight) * expected_sum_rate.mean()
+        + float(args.count_loss_weight) * count_loss.mean()
         + float(args.sinr_penalty_weight) * expected_sinr_penalty.mean()
-        + float(args.binary_weight) * binary_penalty
-        + float(args.count_entropy_weight) * count_entropy.mean()
+        + float(args.output_l2_weight) * output_l2
     )
 
     return loss, {
@@ -321,15 +387,84 @@ def topk_sum_rate_loss(mode_logits, count_logits, correlation, args):
         "selected_sum_rate": float(selected_sum_rate.mean().detach().cpu().item()),
         "selected_valid_rate": float(selected_valid.to(torch.float32).mean().detach().cpu().item()),
         "selected_count": float(selected_count.mean().detach().cpu().item()),
+        "target_count": float(target_count.mean().detach().cpu().item()),
+        "count_match": float((best_count_pos == target_count_pos).to(torch.float32).mean().detach().cpu().item()),
+        "count_loss": float(count_loss.mean().detach().cpu().item()),
         "count_entropy": float(count_entropy.mean().detach().cpu().item()),
-        "binary_penalty": float(binary_penalty.detach().cpu().item()),
+        "count_target_entropy": float(count_target_entropy.mean().detach().cpu().item()),
+        "mode_logit_rms": float(mode_logits.square().mean().sqrt().detach().cpu().item()),
+        "count_logit_rms": float(count_slice.square().mean().sqrt().detach().cpu().item()),
         "sinr_penalty": float(expected_sinr_penalty.mean().detach().cpu().item()),
     }
 
 
-def predict_selected_indices(model, features, mean, std, args, device):
+def direct_topk_indices(mode_logits, count):
+    count = int(count)
+    indices = np.argpartition(-mode_logits, kth=count - 1)[:count]
+    return tuple(sorted(int(v) for v in indices))
+
+
+def ai_greedy_candidate_indices(mode_logits, predicted_count, args):
+    ranking = np.argsort(-np.asarray(mode_logits))
+    count_min = int(args.count_min)
+    count_max = int(args.count_max)
+    count_radius = max(0, int(args.ai_greedy_count_radius))
+    swap_width = max(0, int(args.ai_greedy_swap_width))
+    candidates = set()
+
+    start_count = max(count_min, int(predicted_count) - count_radius)
+    stop_count = min(count_max, int(predicted_count) + count_radius)
+    for count in range(start_count, stop_count + 1):
+        selected = ranking[:count]
+        candidates.add(tuple(sorted(int(v) for v in selected)))
+
+        if swap_width == 0 or count >= len(ranking):
+            continue
+
+        drop_indices = selected[-min(swap_width, count):]
+        add_indices = ranking[count:count + swap_width]
+        selected_set = set(int(v) for v in selected)
+        for drop_index in drop_indices:
+            for add_index in add_indices:
+                swapped = selected_set.copy()
+                swapped.remove(int(drop_index))
+                swapped.add(int(add_index))
+                candidates.add(tuple(sorted(swapped)))
+
+    return sorted(candidates)
+
+
+def refine_indices_with_greedy_search(mode_logits, predicted_count, correlation, args):
+    direct = direct_topk_indices(mode_logits, predicted_count)
+    candidates = ai_greedy_candidate_indices(mode_logits, predicted_count, args)
+    min_sinr_floor = float(baseline.CONFIG["sum_rate_baseline"]["min_sinr_linear"])
+
+    best_indices = direct
+    best_sum_rate = -math.inf
+    found_valid = False
+    for indices in candidates:
+        sum_rate, min_sinr, _ = link_metrics_for_indices(correlation, indices)
+        valid = min_sinr >= min_sinr_floor
+        if valid and (not found_valid or sum_rate > best_sum_rate):
+            best_indices = indices
+            best_sum_rate = sum_rate
+            found_valid = True
+        elif not found_valid and sum_rate > best_sum_rate:
+            best_indices = indices
+            best_sum_rate = sum_rate
+
+    return best_indices, {
+        "candidate_count": len(candidates),
+        "changed": best_indices != direct,
+    }
+
+
+def predict_selected_indices(model, features, mean, std, args, device, correlation=None):
     normalized = ((features - mean) / std).astype(np.float32)
     selected = []
+    refinement_candidates = 0
+    refinement_changes = 0
+    use_ai_greedy = bool(args.ai_greedy_enabled) and correlation is not None
     model.eval()
     with torch.no_grad():
         count_values = count_values_for_args(args, device=device)
@@ -339,11 +474,24 @@ def predict_selected_indices(model, features, mean, std, args, device):
             count_slice = count_logits[:, int(args.count_min) - 1:int(args.count_max)]
             count_pos = count_slice.argmax(dim=1)
             counts = count_values[count_pos].cpu().numpy().astype(int)
-            for row_logits, k in zip(mode_logits.cpu().numpy(), counts):
-                indices = np.argpartition(-row_logits, kth=int(k) - 1)[:int(k)]
-                indices = tuple(sorted(int(v) for v in indices))
+            for offset, (row_logits, k) in enumerate(zip(mode_logits.cpu().numpy(), counts)):
+                if use_ai_greedy:
+                    indices, details = refine_indices_with_greedy_search(
+                        row_logits,
+                        k,
+                        correlation[start + offset],
+                        args,
+                    )
+                    refinement_candidates += details["candidate_count"]
+                    refinement_changes += int(details["changed"])
+                else:
+                    indices = direct_topk_indices(row_logits, k)
                 selected.append(indices)
-    return selected
+    return selected, {
+        "enabled": use_ai_greedy,
+        "avg_candidates": refinement_candidates / max(len(selected), 1),
+        "changed_rate": refinement_changes / max(len(selected), 1),
+    }
 
 
 def link_metrics_for_indices(correlation, indices):
@@ -362,29 +510,37 @@ def link_metrics_for_indices(correlation, indices):
 
 
 def evaluate_model(model, mean, std, args, device):
-    max_rows = None if int(args.eval_max_rows) <= 0 else int(args.eval_max_rows)
-    features = load_validation_features(max_rows=max_rows)
+    features, optimal_sum_rates, reference_path = load_evaluation_reference(args)
     eval_cache_path = args.eval_cache_path
-    if max_rows is not None:
-        stem = Path(eval_cache_path).stem
-        suffix = Path(eval_cache_path).suffix or ".npz"
-        eval_cache_path = f"{stem}_{max_rows}{suffix}"
+    stem = Path(eval_cache_path).stem
+    suffix = Path(eval_cache_path).suffix or ".npz"
+    eval_cache_path = f"{stem}_{reference_path.stem}_{len(features)}{suffix}"
 
     correlation = load_or_build_correlation_cache(
         features,
         eval_cache_path,
         rebuild=bool(args.rebuild_eval_cache),
     )
-    selected = predict_selected_indices(model, features, mean, std, args, device)
+    selected, refinement = predict_selected_indices(
+        model,
+        features,
+        mean,
+        std,
+        args,
+        device,
+        correlation=correlation,
+    )
     pattern_counts = Counter(selected)
 
     min_sinr_floor = float(baseline.CONFIG["sum_rate_baseline"]["min_sinr_linear"])
     counts = np.asarray([len(indices) for indices in selected], dtype=np.int32)
     metrics = [link_metrics_for_indices(correlation[i], indices) for i, indices in enumerate(selected)]
-    sum_rates = np.asarray([item[0] for item in metrics], dtype=np.float32)
+    sum_rates = np.asarray([item[0] for item in metrics], dtype=np.float64)
     min_sinrs = np.asarray([item[1] for item in metrics], dtype=np.float32)
     worst_corr_db = np.asarray([item[2] for item in metrics], dtype=np.float32)
     valid = (counts > 0) & (min_sinrs >= min_sinr_floor)
+    comparable_sum_rates = np.minimum(sum_rates, optimal_sum_rates)
+    sum_rate_ratio = comparable_sum_rates.sum() / max(optimal_sum_rates.sum(), baseline.EPS)
 
     finite_sinrs = min_sinrs[np.isfinite(min_sinrs) & (min_sinrs > 0.0)]
     finite_worst = worst_corr_db[np.isfinite(worst_corr_db)]
@@ -392,6 +548,8 @@ def evaluate_model(model, mean, std, args, device):
     return {
         "rows": int(len(features)),
         "avg_sum_rate": float(sum_rates.mean()),
+        "rule_avg_sum_rate": float(optimal_sum_rates.mean()),
+        "sum_rate_ratio": float(sum_rate_ratio),
         "avg_valid_sum_rate": float(np.where(valid, sum_rates, 0.0).mean()),
         "valid_rate": float(valid.mean()),
         "avg_count": float(counts.mean()),
@@ -402,23 +560,26 @@ def evaluate_model(model, mean, std, args, device):
         "top_mask_rows": int(pattern_counts.most_common(1)[0][1]) if pattern_counts else 0,
         "avg_min_sinr_db": float(np.mean([power_linear_to_db(v) for v in finite_sinrs])) if finite_sinrs.size else -math.inf,
         "avg_worst_corr_db": float(finite_worst.mean()) if finite_worst.size else -math.inf,
+        "ai_greedy_enabled": bool(refinement["enabled"]),
+        "ai_greedy_avg_candidates": float(refinement["avg_candidates"]),
+        "ai_greedy_changed_rate": float(refinement["changed_rate"]),
     }
 
 
 def make_checkpoint(model, mean, std, args, best_metric):
-    train_config = copy.deepcopy(baseline.CONFIG["train"])
-    train_config.update(
-        {
-            "checkpoint_path": args.checkpoint_path,
-            "hidden_size": int(args.hidden_size),
-            "hidden_layers": int(args.hidden_layers),
-            "dropout": float(args.dropout),
-            "peak_selection": "topk_count",
-            "count_min": int(args.count_min),
-            "count_max": int(args.count_max),
-            "unsupervized": True,
-        }
-    )
+    train_config = {
+        "checkpoint_path": args.checkpoint_path,
+        "hidden_size": int(args.hidden_size),
+        "hidden_layers": int(args.hidden_layers),
+        "dropout": float(args.dropout),
+        "peak_selection": "topk_count_ai_greedy" if args.ai_greedy_enabled else "topk_count",
+        "count_min": int(args.count_min),
+        "count_max": int(args.count_max),
+        "ai_greedy_enabled": bool(args.ai_greedy_enabled),
+        "ai_greedy_count_radius": int(args.ai_greedy_count_radius),
+        "ai_greedy_swap_width": int(args.ai_greedy_swap_width),
+        "unsupervized": True,
+    }
     return {
         "model_state_dict": model.state_dict(),
         "feature_mean": mean,
@@ -437,7 +598,9 @@ def make_checkpoint(model, mean, std, args, best_metric):
 def save_checkpoint(model, mean, std, args, best_metric):
     checkpoint_path = resolve_path(args.checkpoint_path)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(make_checkpoint(model, mean, std, args, best_metric), checkpoint_path)
+    temp_path = checkpoint_path.with_name(f"{checkpoint_path.name}.{os.getpid()}.tmp")
+    torch.save(make_checkpoint(model, mean, std, args, best_metric), temp_path)
+    temp_path.replace(checkpoint_path)
     return checkpoint_path
 
 
@@ -446,6 +609,7 @@ def main():
         raise SystemExit("train_unsupervized.py is config-only. Edit config.yaml train_unsupervized instead.")
 
     args = load_train_config()
+    checkpoint_target = resolve_path(args.checkpoint_path)
     torch.manual_seed(int(args.seed))
     np.random.seed(int(args.seed))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -490,13 +654,19 @@ def main():
     print(f"total SNR: {baseline.CONFIG['sum_rate_baseline']['snr_db']} dB")
     print(f"minimum SINR: {baseline.CONFIG['sum_rate_baseline']['min_sinr_linear']} linear")
     print(f"count range: {args.count_min}..{args.count_max}")
-    print(f"checkpoint: {resolve_path(args.checkpoint_path)}")
+    print(f"evaluation reference: {resolve_path(args.eval_reference_path)}")
+    print(
+        "AI+Greedy searching: "
+        f"{'on' if args.ai_greedy_enabled else 'off'} "
+        f"(count radius={args.ai_greedy_count_radius}, swap width={args.ai_greedy_swap_width})"
+    )
+    print(f"checkpoint: {checkpoint_target}")
     print(
         "loss: "
-        f"-{args.sum_rate_weight}*expected_topk_sum_rate "
+        f"-{args.sum_rate_weight}*target_weighted_sum_rate "
+        f"+ {args.count_loss_weight}*count_distillation "
         f"+ {args.sinr_penalty_weight}*sinr_penalty "
-        f"+ {args.binary_weight}*binary "
-        f"+ {args.count_entropy_weight}*count_entropy"
+        f"+ {args.output_l2_weight}*output_l2"
     )
 
     best_metric = -math.inf
@@ -533,32 +703,40 @@ def main():
         )
         if should_eval:
             metrics = evaluate_model(model, mean, std, args, device)
-            metric = metrics["avg_sum_rate"]
+            metric = metrics["sum_rate_ratio"]
             tqdm.write(
                 f"epoch {epoch:04d} | loss={averaged['loss']:.5f} | "
                 f"expected_sum_rate={averaged['expected_sum_rate']:.3f} | "
                 f"selected_sum_rate={averaged['selected_sum_rate']:.3f} | "
                 f"selected_count={averaged['selected_count']:.2f} | "
+                f"target_count={averaged['target_count']:.2f} | "
+                f"count_match={averaged['count_match']:.1%} | "
                 f"count_entropy={averaged['count_entropy']:.3f} | "
+                f"logit_rms={averaged['mode_logit_rms']:.2f}/{averaged['count_logit_rms']:.2f} | "
                 f"eval_sum_rate={metrics['avg_sum_rate']:.3f} | "
-                f"valid_sum_rate={metrics['avg_valid_sum_rate']:.3f} | "
-                f"eval_valid={metrics['valid_rate']:.2%} | "
+                f"rule_sum_rate={metrics['rule_avg_sum_rate']:.3f} | "
+                f"sum_rate_ratio={metrics['sum_rate_ratio']:.2%} | "
                 f"avg_count={metrics['avg_count']:.2f} | "
                 f"count_range={metrics['min_count']}-{metrics['max_count']} | "
                 f"unique_masks={metrics['unique_masks']} | "
-                f"top_mask_rows={metrics['top_mask_rows']}/{metrics['rows']}"
+                f"top_mask_rows={metrics['top_mask_rows']}/{metrics['rows']} | "
+                f"ai_greedy_candidates={metrics['ai_greedy_avg_candidates']:.1f} | "
+                f"ai_greedy_changed={metrics['ai_greedy_changed_rate']:.1%}"
             )
         else:
-            metric = averaged["expected_sum_rate"]
+            metric = averaged["expected_sum_rate"] if int(args.eval_every) <= 0 else None
             tqdm.write(
                 f"epoch {epoch:04d} | loss={averaged['loss']:.5f} | "
                 f"expected_sum_rate={averaged['expected_sum_rate']:.3f} | "
                 f"selected_sum_rate={averaged['selected_sum_rate']:.3f} | "
                 f"selected_count={averaged['selected_count']:.2f} | "
-                f"count_entropy={averaged['count_entropy']:.3f}"
+                f"target_count={averaged['target_count']:.2f} | "
+                f"count_match={averaged['count_match']:.1%} | "
+                f"count_entropy={averaged['count_entropy']:.3f} | "
+                f"logit_rms={averaged['mode_logit_rms']:.2f}/{averaged['count_logit_rms']:.2f}"
             )
 
-        if metric > best_metric:
+        if metric is not None and metric > best_metric:
             best_metric = metric
             checkpoint_path = save_checkpoint(model, mean, std, args, best_metric)
 
