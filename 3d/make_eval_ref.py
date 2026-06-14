@@ -47,19 +47,19 @@ def axis_bounds(name):
 
 
 def load_generation_config():
-    config = baseline.CONFIG.get("make_unsupervized_eval_reference")
+    config = baseline.CONFIG.get("make_eval_ref")
     if not isinstance(config, dict):
-        raise ValueError("config.yaml must contain a make_unsupervized_eval_reference section.")
+        raise ValueError("config.yaml must contain a make_eval_ref section.")
     missing = [key for key in REQUIRED_CONFIG_KEYS if key not in config]
     if missing:
         raise ValueError(
-            "Missing make_unsupervized_eval_reference config keys: "
+            "Missing make_eval_ref config keys: "
             + ", ".join(missing)
         )
     if int(config["num_samples"]) < 1:
-        raise ValueError("make_unsupervized_eval_reference.num_samples must be >= 1.")
+        raise ValueError("make_eval_ref.num_samples must be >= 1.")
     if int(config["workers"]) < 1:
-        raise ValueError("make_unsupervized_eval_reference.workers must be >= 1.")
+        raise ValueError("make_eval_ref.workers must be >= 1.")
     return config
 
 
@@ -88,7 +88,7 @@ def solve_task(task):
         pitch_deg=0.0,
         yaw_deg=0.0,
     )
-    started = time.time()
+    started = time.perf_counter()
     result = baseline.find_sum_rate_modes(pose, baseline.CONFIG, verbose=False)
     return {
         "sample_id": sample_id,
@@ -99,7 +99,7 @@ def solve_task(task):
         "optimal_focus_indices": baseline.format_indices(result["focus_indices"]),
         "optimal_sum_rate_bps_hz": f"{result['sum_rate_bps_hz']:.9f}",
         "worst_correlation_db": f"{result['worst_correlation_db']:.9f}",
-        "elapsed_s": f"{time.time() - started:.6f}",
+        "elapsed_s": f"{time.perf_counter() - started:.6f}",
         "combinations_checked": result["total_combinations_checked"],
         "rx_grid_n": int(baseline.CONFIG["rx_grid_n"]),
         "snr_db": float(baseline.CONFIG["sum_rate_baseline"]["snr_db"]),

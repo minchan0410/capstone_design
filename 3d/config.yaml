@@ -36,11 +36,11 @@ dataset:
     min: 1.0
     max: 1.5
 
-train_unsupervized:
+train:
   num_samples: 10000
   seed: 0
   train_cache_path: unsupervized_train_correlations.npz
-  checkpoint_path: model.pt
+  checkpoint_path: model2.pt
   batch_size: 256
   epochs: 500
   lr: 0.0002
@@ -64,12 +64,12 @@ train_unsupervized:
   eval_every: 20
   # Training reads only this CSV and the first eval_max_rows rows.
   eval_max_rows: 100
-  eval_reference_path: unsupervized_eval_reference.csv
+  eval_reference_path: eval.csv
   eval_cache_path: unsupervized_validation_correlations.npz
   rebuild_train_cache: false
   rebuild_eval_cache: false
 
-make_unsupervized_eval_reference:
+make_eval_ref:
   # This file can grow independently while training uses eval_reference_path above.
   output_path: eval.csv
   num_samples: 1000

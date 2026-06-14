@@ -78,25 +78,25 @@ class Focus3DTopKNet(torch.nn.Module):
 
 
 def load_train_config():
-    config = baseline.CONFIG.get("train_unsupervized")
+    config = baseline.CONFIG.get("train")
     if not isinstance(config, dict):
-        raise ValueError("config.yaml must contain a train_unsupervized section.")
+        raise ValueError("config.yaml must contain a train section.")
 
     missing = [key for key in REQUIRED_CONFIG_KEYS if key not in config]
     if missing:
-        raise ValueError(f"Missing train_unsupervized config keys: {', '.join(missing)}")
+        raise ValueError(f"Missing train config keys: {', '.join(missing)}")
 
     args = SimpleNamespace(**copy.deepcopy(config))
     if int(args.count_min) < 1:
-        raise ValueError("train_unsupervized.count_min must be >= 1.")
+        raise ValueError("train.count_min must be >= 1.")
     if int(args.count_max) > OUTPUT_SIZE:
-        raise ValueError(f"train_unsupervized.count_max must be <= {OUTPUT_SIZE}.")
+        raise ValueError(f"train.count_max must be <= {OUTPUT_SIZE}.")
     if int(args.count_min) > int(args.count_max):
-        raise ValueError("train_unsupervized.count_min must be <= count_max.")
+        raise ValueError("train.count_min must be <= count_max.")
     if int(args.ai_greedy_count_radius) < 0:
-        raise ValueError("train_unsupervized.ai_greedy_count_radius must be >= 0.")
+        raise ValueError("train.ai_greedy_count_radius must be >= 0.")
     if int(args.ai_greedy_swap_width) < 0:
-        raise ValueError("train_unsupervized.ai_greedy_swap_width must be >= 0.")
+        raise ValueError("train.ai_greedy_swap_width must be >= 0.")
     return args
 
 
@@ -237,7 +237,7 @@ def load_evaluation_reference(args):
     if not reference_path.exists():
         raise FileNotFoundError(
             f"Evaluation reference not found: {reference_path}. "
-            "Run make_unsupervized_eval_reference.py first."
+            "Run make_eval_ref.py first."
         )
 
     rows = []
@@ -251,7 +251,7 @@ def load_evaluation_reference(args):
         if len(rows) < max_rows:
             raise ValueError(
                 f"Evaluation reference is incomplete: {len(rows)}/{max_rows} rows in {reference_path}. "
-                "Finish make_unsupervized_eval_reference.py first."
+                "Finish make_eval_ref.py first."
             )
         rows = rows[:max_rows]
     if not rows:
@@ -606,7 +606,7 @@ def save_checkpoint(model, mean, std, args, best_metric):
 
 def main():
     if len(sys.argv) > 1:
-        raise SystemExit("train_unsupervized.py is config-only. Edit config.yaml train_unsupervized instead.")
+        raise SystemExit("train.py is config-only. Edit config.yaml train instead.")
 
     args = load_train_config()
     checkpoint_target = resolve_path(args.checkpoint_path)
