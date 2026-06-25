@@ -16,7 +16,7 @@ import train
 # User settings
 # ---------------------------------------------------------------------------
 REFERENCE_CSV = "eval.csv"
-CHECKPOINT_PATH = "model2.pt"
+CHECKPOINT_PATH = "model.pt"
 SUM_RATE_PLOT_PATH = "sum_rate_distribution.png"
 SUM_RATE_HISTOGRAM_BINS = 45
 SUM_RATE_KDE_POINTS = 500
